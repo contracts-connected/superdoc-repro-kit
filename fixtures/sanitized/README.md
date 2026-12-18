@@ -1,7 +1,9 @@
 # Sanitized real templates
 
-These five packages are real contract templates from our customers' workflow, passed through
-`tools/sanitize.py`. They keep every structure the cases depend on and none of the content.
+These five packages began as contract templates from our customers' workflow and were passed through
+`tools/sanitize.py`, which replaces every word, digit and human-readable attribute with random characters
+of the same length and every image with a placeholder. They keep every structure the cases depend on;
+nothing in them derives from the original content.
 
 | File | What it is | Used by |
 | --- | --- | --- |

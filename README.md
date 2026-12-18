@@ -106,4 +106,4 @@ scripts/run-linux.sh the matrix in Docker
 results/<platform>.json
 ```
 
-License: MIT for the scripts. The fixtures contain no customer data.
+License: MIT for the scripts. The five files in `fixtures/sanitized/` began as customer templates: their text and human-readable attributes were replaced with random letters of the same length, digits with random digits, and images with placeholders, so nothing in them derives from the original wording. Do not add real documents: build new fixtures from `lib/` or run them through `tools/sanitize.py` first.

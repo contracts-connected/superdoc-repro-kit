@@ -2,9 +2,12 @@
 """Sanitize a real .docx template so it can be shared, keeping every structure a repro depends on.
 
 What changes
-  * Every word inside <w:t>, <w:delText> and VML textpath strings is replaced by a pseudo-word of the SAME
-    length and case pattern (digits are remapped too), so character offsets, run boundaries, paraIds and
-    the paragraph buffer the Document API computes stay identical.
+  * Every word inside <w:t>, <w:delText> and VML textpath strings is replaced by RANDOM letters of the SAME
+    length and case pattern (digits become random digits), so character offsets, run boundaries, paraIds and
+    the paragraph buffer the Document API computes stay identical. Nothing is derived from the original
+    text, so the replacement cannot be reversed.
+  * Human-readable attributes (content-control aliases, bookmark names, form-field names, help and status
+    text, list entries) are replaced the same way.
   * Placeholder tokens are kept verbatim across run boundaries: {{code}}, [code], [code} and {code}.
   * A short list of generic contract words (Initials, Page, Buyer, Seller, ...) is kept for readability.
   * Tracked-change / comment authors -> "Author A", "Author B" ...; initials -> "AA".
@@ -12,7 +15,8 @@ What changes
   * External relationship targets and HYPERLINK field URLs -> https://example.com/
   * Embedded fonts (licensed binaries) are removed.
   * Images are replaced by a neutral placeholder of the same pixel size (EMF/WMF become PNG; the
-    relationship target and content type are updated). The package thumbnail is removed.
+    relationship target and content type are updated). The package thumbnail is removed. Without Pillow
+    the script refuses to run, so no original image is ever kept.
 
 What stays
   * All XML structure: paragraphs, runs, rPr/pPr, sectPr, tables, SDTs (tags, aliases, ids, locks),
@@ -21,12 +25,12 @@ What stays
 Usage: python tools/sanitize.py <in.docx> <out.docx>
 Prints a leak check: any word of 4+ letters from the original text that still appears in the output.
 """
-import hashlib, io, re, sys, zipfile
+import io, re, secrets, sys, zipfile
 from html import unescape
 
 try:
     from PIL import Image, ImageDraw
-except ImportError:  # images are then replaced by a 1x1 PNG
+except ImportError:
     Image = None
 
 KEEP = set("""
@@ -39,17 +43,17 @@ schedule values value payment tax exhibit section article clause party parties o
 TOKEN = re.compile(r"\{\{[^{}\n]{1,80}\}\}|\[[A-Za-z0-9_ .#:/-]{1,80}[\]\}]|\{[A-Za-z_][A-Za-z0-9_ .:-]{0,80}\}")
 TEXT_NODE = re.compile(r"(<w:(?:t|delText)(?:\s[^>]*)?>)([^<]*)(</w:(?:t|delText)>)")
 VOWELS, CONS = "aeiou", "bcdfghjklmnprstvw"
+OWN_PLACEHOLDERS = {"sanitized", "author", "image"}
 
 
 def pseudo(word):
-    """Deterministic pseudo-word with the same length and per-character case pattern."""
+    """Random pseudo-word with the same length and per-character case pattern."""
     if word.lower() in KEEP:
         return word
-    h = hashlib.sha256(word.lower().encode()).digest()
     out = []
     for i, ch in enumerate(word):
         pool = CONS if i % 2 == 0 else VOWELS
-        c = pool[h[i % len(h)] % len(pool)]
+        c = secrets.choice(pool)
         out.append(c.upper() if ch.isupper() else c)
     return "".join(out)
 
@@ -68,7 +72,7 @@ def scramble(text, protected):
             out[i:j] = pseudo(text[i:j])
             i = j
         elif text[i].isdigit():
-            out[i] = str((int(text[i]) * 7 + 3) % 10)
+            out[i] = str(secrets.randbelow(10))
             i += 1
         else:
             i += 1
@@ -110,8 +114,39 @@ def author_alias(name):
     return AUTHORS[name]
 
 
+TEXT_ATTRIBUTES = re.compile(
+    r'(<w:(?:alias|helpText|statusText|listEntry)\b[^>]*?\bw:val=")([^"]*)(")'
+    r'|(<w:(?:bookmarkStart|name)\b[^>]*?\bw:(?:name|val)=")(?!_)([^"]*)(")'
+    r'|(<w:listItem\b[^>]*?\bw:(?:displayText|value)=")([^"]*)(")'
+)
+
+
+def scramble_attribute(value):
+    text = unescape(value)
+    protected = [False] * len(text)
+    for m in TOKEN.finditer(text):
+        for k in range(m.start(), m.end()):
+            protected[k] = True
+    return xml_escape(scramble(text, protected)).replace('"', "&quot;")
+
+
+def sanitize_attributes(xml):
+    def one(m):
+        groups = [g for g in m.groups()]
+        for at in (0, 3, 6):
+            if groups[at] is not None:
+                return groups[at] + scramble_attribute(groups[at + 1]) + groups[at + 2]
+        return m.group(0)
+    return TEXT_ATTRIBUTES.sub(one, xml)
+
+
+def attribute_text(xml):
+    return " ".join(unescape(v) for m in TEXT_ATTRIBUTES.finditer(xml) for v in (m.group(2), m.group(5), m.group(8)) if v)
+
+
 def sanitize_word_xml(xml):
     xml = sanitize_text_nodes(xml)
+    xml = sanitize_attributes(xml)
     xml = re.sub(r'(w:author=")([^"]*)(")', lambda m: m.group(1) + author_alias(m.group(2)) + m.group(3), xml)
     xml = re.sub(r'(w:initials=")([^"]*)(")', r'\1AA\3', xml)
     xml = re.sub(r'(<wp:docPr\b[^>]*?\bname=")([^"]*)(")', r'\1Image\3', xml)
@@ -133,8 +168,6 @@ def blank_text(xml):
 
 
 def placeholder_image(data, fmt):
-    if Image is None:
-        return None
     try:
         im = Image.open(io.BytesIO(data))
         w, h = im.size
@@ -156,6 +189,9 @@ VECTOR = {".emf", ".wmf"}
 
 
 def main(src, dst):
+    if Image is None:
+        sys.stderr.write("Pillow is required: without it the original images would be kept. pip install pillow\n")
+        return 2
     zin = zipfile.ZipFile(src)
     names = zin.namelist()
     originals_text = []
@@ -169,6 +205,7 @@ def main(src, dst):
         if low.startswith("word/") and low.endswith(".xml"):
             xml = data.decode("utf-8")
             originals_text.append(" ".join(unescape(m.group(2)) for m in TEXT_NODE.finditer(xml)))
+            originals_text.append(attribute_text(xml))
             xml = sanitize_word_xml(xml)
             if low == "word/fonttable.xml":
                 xml = re.sub(r"<w:embed(?:Regular|Bold|Italic|BoldItalic)\b[^>]*/>", "", xml)
@@ -200,15 +237,11 @@ def main(src, dst):
         elif low.startswith("word/media/"):
             ext = "." + low.rsplit(".", 1)[-1]
             if ext in RASTER:
-                new = placeholder_image(data, RASTER[ext])
-                if new:
-                    data = new
+                data = placeholder_image(data, RASTER[ext])
             elif ext in VECTOR:
-                new = placeholder_image(b"", "PNG")
-                if new:
-                    newname = name.rsplit(".", 1)[0] + ".png"
-                    renamed[name] = newname
-                    name, data = newname, new
+                newname = name.rsplit(".", 1)[0] + ".png"
+                renamed[name] = newname
+                name, data = newname, placeholder_image(b"", "PNG")
         out_entries.append((name, data))
 
     # rewrite relationship targets for renamed media, and make sure png has a content type
@@ -245,11 +278,12 @@ def main(src, dst):
         if n.endswith(".xml") or n.endswith(".rels"):
             x = zchk.read(n).decode("utf-8", "replace")
             blob.append(" ".join(unescape(m.group(2)) for m in TEXT_NODE.finditer(x)))
+            blob.append(attribute_text(x))
             blob.append(re.sub(r"<[^>]+>", " ", x) if n.startswith("docProps") or n.startswith("customXml") else "")
     after = " ".join(blob)
     orig = " ".join(originals_text)
     orig_wo_tokens = TOKEN.sub(" ", orig)
-    words = {w for w in re.findall(r"[A-Za-z][A-Za-z]{3,}", orig_wo_tokens) if w.lower() not in KEEP}
+    words = {w for w in re.findall(r"[A-Za-z][A-Za-z]{3,}", orig_wo_tokens) if w.lower() not in KEEP | OWN_PLACEHOLDERS}
     after_wo_tokens = TOKEN.sub(" ", after)
     after_words = set(re.findall(r"[A-Za-z][A-Za-z]{3,}", after_wo_tokens))
     leaks = sorted(w for w in words if w in after_words)
